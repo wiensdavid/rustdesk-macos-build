@@ -59,7 +59,19 @@ jobs:
           grep -q "\"${PUB_KEY}\""   "$CFG" || { echo "::error::Key nicht ersetzt"; exit 1; }
 
       - name: Build-Werkzeuge installieren
-        run: brew install llvm create-dmg nasm
+        run: brew install llvm create-dmg
+
+      - name: NASM 2.16 installieren
+        run: |
+          # Kein `brew install nasm`: das liefert NASM 3.x, damit bricht aom (vcpkg)
+          # auf x86_64 ab ("multipass optimization not supported").
+          # RustDesk selbst nutzt NASM 2.16.03 aus dem offiziellen Release.
+          curl -fsSL -o "$RUNNER_TEMP/nasm.zip" https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          unzip -q "$RUNNER_TEMP/nasm.zip" -d "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/nasm-bin"
+          cp "$RUNNER_TEMP/nasm-2.16.03/nasm" "$RUNNER_TEMP/nasm-bin/nasm"
+          echo "$RUNNER_TEMP/nasm-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/nasm-bin/nasm" --version | grep -q "version 2\." || { echo "::error::falsche NASM-Version"; exit 1; }
 
       - name: Flutter installieren
         uses: subosito/flutter-action@v2
@@ -71,6 +83,13 @@ jobs:
         run: |
           cd "$(dirname "$(dirname "$(which flutter)")")"
           git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+      - name: Flutter-Workaround (wie upstream)
+        run: |
+          # https://github.com/flutter/flutter/issues/133533
+          F="$(dirname "$(dirname "$(which flutter)")")/packages/flutter/lib/src/scheduler/binding.dart"
+          sed -i '' -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' "$F"
+          grep -n '_setFramesEnabledState(false);' "$F"
 
       - name: Rust installieren
         uses: dtolnay/rust-toolchain@master
@@ -105,10 +124,27 @@ jobs:
 
       - name: vcpkg-Bibliotheken installieren
         run: |
-          "$VCPKG_ROOT/vcpkg" install --triplet ${{ matrix.triplet }} --x-install-root="$VCPKG_ROOT/installed"
+          nasm --version
+          if ! "$VCPKG_ROOT/vcpkg" install --triplet ${{ matrix.triplet }} --x-install-root="$VCPKG_ROOT/installed"; then
+            # Bei Fehlern die vcpkg-Logs ausgeben, sonst sieht man die Ursache nicht
+            find "$VCPKG_ROOT/buildtrees" -name "*.log" | while read -r f; do
+              echo "::group::$f"; cat "$f"; echo "::endgroup::"
+            done
+            exit 1
+          fi
 
       - name: RustDesk bauen
-        run: python3 ./build.py --flutter
+        run: |
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            # wie upstream: Apple-Silicon-Build ab macOS 12.3
+            MIN_MACOS_VERSION="12.3"
+            sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+            sed -i '' -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+            sed -i '' -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+            sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+          fi
+          # gleiche Features wie die offizielle RustDesk-App
+          python3 ./build.py --flutter --hwcodec --unix-file-copy-paste
 
       - name: Signier-Zertifikat importieren
         if: env.HAS_CERT == 'true'
@@ -122,7 +158,7 @@ jobs:
           security create-keychain -p "$KC_PW" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KC_PW" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN"
           security set-key-partition-list -S apple-tool:,apple: -k "$KC_PW" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
