@@ -30,7 +30,7 @@ jobs:
         include:
           - arch: arm64          # Apple Silicon (M1/M2/M3/M4)
             target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15         # macos-14 wird von GitHub nicht mehr unterstützt
             triplet: arm64-osx
           - arch: x86_64         # Intel-Macs
             target: x86_64-apple-darwin
