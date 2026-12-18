@@ -69,16 +69,16 @@ jobs:
 
       # Intel: Homebrew hat dort keine fertigen LLVM-Pakete mehr und baut aus dem
       # Quellcode (hing im Test >30 Min.). Daher fertiges LLVM-Release.
+      # Nur entpacken, keine install-llvm-action: die setzt DYLD_LIBRARY_PATH,
+      # damit stürzen cargo und andere Tools mit Segfault ab.
       - name: LLVM installieren (x86_64, LLVM-Release)
         if: matrix.arch == 'x86_64'
-        uses: KyleMayes/install-llvm-action@v2
-        with:
-          version: "15.0.7"
-          directory: ${{ runner.temp }}/llvm
-
-      - name: LLVM-Pfad setzen (x86_64)
-        if: matrix.arch == 'x86_64'
-        run: echo "LLVM_DIR=$RUNNER_TEMP/llvm" >> "$GITHUB_ENV" && "$RUNNER_TEMP/llvm/bin/clang" --version
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm"
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang%2Bllvm-15.0.7-x86_64-apple-darwin21.0.tar.xz \
+            | tar -xJ --strip-components=1 -C "$RUNNER_TEMP/llvm"
+          echo "LLVM_DIR=$RUNNER_TEMP/llvm" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/llvm/bin/clang" --version
 
       - name: NASM 2.16 installieren
         run: |
