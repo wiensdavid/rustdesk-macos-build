@@ -107,7 +107,7 @@ jobs:
         include:
           - arch: arm64          # Apple Silicon (M1/M2/M3/M4)
             target: aarch64-apple-darwin
-            os: macos-26
+            os: macos-15         # macos-26 (arm) bekam bei GitHub mehrfach keinen Runner
             bridge: bridge-artifact-flutter-3.44
             extra-build-args: "--screencapturekit"
           - arch: x86_64         # Intel-Macs
