@@ -1,41 +1,120 @@
 name: RustDesk macOS (Dentacom)
 
+# Baut RustDesk für macOS mit eurem eigenen Server (dentacom.spdns.de).
+# Aufbau folgt dem offiziellen RustDesk-Workflow (flutter-build.yml / bridge.yml) der
+# jeweiligen Version. Abgestimmt auf RustDesk 1.5.5. Bei einer neuen Version zuerst
+# deren flutter-build.yml mit den Werten unten vergleichen.
+
 on:
   workflow_dispatch:
     inputs:
       rustdesk_tag:
-        description: "RustDesk Release-Tag (z. B. 1.4.5)"
+        description: "RustDesk Release-Tag (z. B. 1.5.5)"
         required: true
-        default: "1.4.5"
+        default: "1.5.5"
+
+permissions:
+  contents: read
 
 env:
   # Eure Server-Werte (nicht geheim, der Key ist ein Public Key)
   ID_SERVER: "dentacom.spdns.de"
   PUB_KEY: "JOq0OODtT5ZdfRK9GvcE4Q8pHyZaeAVmev7JHjDDWZ0="
-  # Zusätzlich als Build-Variablen, falls die RustDesk-Version option_env! nutzt
-  RENDEZVOUS_SERVER: "dentacom.spdns.de"
-  RS_PUB_KEY: "JOq0OODtT5ZdfRK9GvcE4Q8pHyZaeAVmev7JHjDDWZ0="
-  # Versionen passend zu RustDesk 1.4.5 (aus dessen flutter-build.yml)
-  FLUTTER_VERSION: "3.24.5"
-  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  # Versionen wie in RustDesk 1.5.5 (.github/workflows/flutter-build.yml und bridge.yml)
   MAC_RUST_VERSION: "1.81"
-  VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
+  BRIDGE_RUST_VERSION: "1.75"
+  FLUTTER_VERSION: "3.24.5"            # Intel
+  FLUTTER_MACOS_ARM_VERSION: "3.44.9"  # Apple Silicon
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
 
 jobs:
+  # Die Flutter-Rust-Bridge wird wie bei RustDesk auf Linux erzeugt,
+  # einmal für Flutter 3.24 (Intel) und einmal für Flutter 3.44 (Apple Silicon).
+  bridge:
+    name: Bridge (Flutter ${{ matrix.flutter }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flutter: "3.22.3"
+            artifact: bridge-artifact
+          - flutter: "3.44.9"
+            artifact: bridge-artifact-flutter-3.44
+    steps:
+      - name: RustDesk-Quellcode holen
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ inputs.rustdesk_tag }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Pakete installieren
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake curl gcc git g++ libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - name: Rust installieren
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.BRIDGE_RUST_VERSION }}
+          components: rustfmt
+
+      - name: Flutter installieren
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.flutter }}
+
+      - name: Bridge-Generator installieren
+        run: |
+          cargo install cargo-expand --version "$CARGO_EXPAND_VERSION" --locked
+          cargo install flutter_rust_bridge_codegen --version "$FLUTTER_RUST_BRIDGE_VERSION" --features uuid --locked
+          if [ "${{ matrix.flutter }}" = "3.22.3" ]; then
+            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+            git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          else
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          fi
+          (cd flutter && flutter pub get --enforce-lockfile)
+
+      - name: Bridge erzeugen
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+
+      - name: Bridge bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+
   build-macos:
     name: macOS ${{ matrix.arch }}
+    needs: bridge
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64          # Apple Silicon (M1/M2/M3/M4)
             target: aarch64-apple-darwin
-            os: macos-14
-            triplet: arm64-osx
+            os: macos-15         # macos-26 (arm) bekam bei GitHub mehrfach keinen Runner
+            bridge: bridge-artifact-flutter-3.44
+            extra-build-args: "--screencapturekit"
           - arch: x86_64         # Intel-Macs
             target: x86_64-apple-darwin
-            os: macos-15-intel
-            triplet: x64-osx
+            os: macos-26-intel
+            bridge: bridge-artifact
+            extra-build-args: ""
     runs-on: ${{ matrix.os }}
     env:
       # Signieren nur, wenn das Zertifikat als Secret hinterlegt ist
@@ -48,6 +127,7 @@ jobs:
           repository: rustdesk/rustdesk
           ref: ${{ inputs.rustdesk_tag }}
           submodules: recursive
+          persist-credentials: false
 
       - name: Server-Werte einsetzen
         run: |
@@ -58,19 +138,61 @@ jobs:
           grep -q "\"${ID_SERVER}\"" "$CFG" || { echo "::error::ID-Server nicht ersetzt"; exit 1; }
           grep -q "\"${PUB_KEY}\""   "$CFG" || { echo "::error::Key nicht ersetzt"; exit 1; }
 
+      - name: Update-Suche abschalten
+        run: |
+          # Sonst bietet die App Updates auf die offizielle Version an. Die hat
+          # eure Servereinstellung nicht. Updates kommen nur über diesen Workflow.
+          perl -0pi -e 's/(pub async fn do_check_software_update\(\) -> hbb_common::ResultType<\(\)> \{\n)/$1    if true { return Ok(()); } \/\/ Dentacom: keine Updates vom offiziellen RustDesk\n/' src/common.rs
+          grep -n "Dentacom: keine Updates" src/common.rs || { echo "::error::Update-Suche nicht abgeschaltet (Code geändert?)"; exit 1; }
+
       - name: Build-Werkzeuge installieren
-        run: brew install llvm create-dmg nasm
+        run: |
+          brew install create-dmg
+          command -v pkg-config >/dev/null || brew install pkg-config
+
+      - name: NASM 2.16 installieren
+        run: |
+          # Kein `brew install nasm`: das liefert NASM 3.x, damit bricht aom (vcpkg) ab.
+          curl -fsSL -o "$RUNNER_TEMP/nasm.zip" https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  $RUNNER_TEMP/nasm.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/nasm.zip" -d "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/nasm-bin"
+          cp "$RUNNER_TEMP/nasm-2.16.03/nasm" "$RUNNER_TEMP/nasm-bin/nasm"
+          echo "$RUNNER_TEMP/nasm-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/nasm-bin/nasm" --version
 
       - name: Flutter installieren
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+          flutter-version: ${{ matrix.arch == 'arm64' && env.FLUTTER_MACOS_ARM_VERSION || env.FLUTTER_VERSION }}
 
-      - name: Flutter-Patch von RustDesk anwenden
+      - name: Flutter vorbereiten (arm64, Flutter 3.44)
+        if: matrix.arch == 'arm64'
+        run: |
+          # 3.44 würde sonst auf Swift Package Manager umstellen
+          flutter config --no-enable-swift-package-manager
+          # RustDesks Quellcode-Anpassungen für Flutter 3.44 (braucht GNU sed)
+          brew install gnu-sed
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+
+      - name: Flutter-Patch von RustDesk anwenden (x86_64, Flutter 3.24)
+        if: matrix.arch == 'x86_64'
         run: |
           cd "$(dirname "$(dirname "$(which flutter)")")"
           git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+      - name: Flutter-Workaround (wie upstream)
+        run: |
+          # https://github.com/flutter/flutter/issues/133533
+          F="$(dirname "$(dirname "$(which flutter)")")/packages/flutter/lib/src/scheduler/binding.dart"
+          sed -i '' -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' "$F"
+          grep -n '_setFramesEnabledState(false);' "$F"
+
+      - name: Flutter-Pakete holen
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
 
       - name: Rust installieren
         uses: dtolnay/rust-toolchain@master
@@ -79,24 +201,11 @@ jobs:
           targets: ${{ matrix.target }}
           components: rustfmt
 
-      - name: rustfmt installieren
-        run: |
-          rustup component add rustfmt --toolchain ${{ env.MAC_RUST_VERSION }}
-          rustfmt --version
-
-      - name: Bridge-Generator installieren
-        run: |
-          cargo install cargo-expand --version 1.0.95 --locked
-          cargo install flutter_rust_bridge_codegen --version "$FLUTTER_RUST_BRIDGE_VERSION" --features uuid --locked
-
-      - name: Flutter-Bridge generieren
-        run: |
-          (cd flutter && flutter pub get)
-          flutter_rust_bridge_codegen \
-            --rust-input ./src/flutter_ffi.rs \
-            --dart-output ./flutter/lib/generated_bridge.dart \
-            --c-output ./flutter/macos/Runner/bridge_generated.h \
-            --llvm-path "$(brew --prefix llvm)"
+      - name: Bridge holen
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.bridge }}
+          path: ./
 
       - name: vcpkg einrichten
         uses: lukka/run-vcpkg@v11
@@ -105,10 +214,33 @@ jobs:
 
       - name: vcpkg-Bibliotheken installieren
         run: |
-          "$VCPKG_ROOT/vcpkg" install --triplet ${{ matrix.triplet }} --x-install-root="$VCPKG_ROOT/installed"
+          nasm --version
+          if ! "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"; then
+            # Bei Fehlern die vcpkg-Logs ausgeben, sonst sieht man die Ursache nicht
+            find "$VCPKG_ROOT/buildtrees" -name "*.log" | while read -r f; do
+              echo "::group::$f"; cat "$f"; echo "::endgroup::"
+            done
+            exit 1
+          fi
 
       - name: RustDesk bauen
-        run: python3 ./build.py --flutter
+        run: |
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            # wie upstream: Apple-Silicon-Build ab macOS 12.3
+            MIN_MACOS_VERSION="12.3"
+            sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+            sed -i '' -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+            sed -i '' -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+            sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+            export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS_VERSION}"
+          fi
+          # gleiche Features wie die offizielle RustDesk-App
+          python3 ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.extra-build-args }}
+
+      - name: create-dmg robuster machen
+        run: |
+          CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
+          sed -i '' -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
 
       - name: Signier-Zertifikat importieren
         if: env.HAS_CERT == 'true'
@@ -122,7 +254,7 @@ jobs:
           security create-keychain -p "$KC_PW" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KC_PW" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN"
           security set-key-partition-list -S apple-tool:,apple: -k "$KC_PW" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
@@ -133,12 +265,13 @@ jobs:
         env:
           SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
-          APP=flutter/build/macos/Build/Products/Release/RustDesk.app
-          ENT=flutter/macos/Runner/Release.entitlements
-          [ -f "$ENT" ] || { echo "::error::$ENT fehlt"; ls flutter/macos/Runner; exit 1; }
-          codesign --force --deep --timestamp --options runtime \
-            --entitlements "$ENT" --sign "$SIGN_IDENTITY" "$APP"
-          codesign --verify --deep --strict --verbose=2 "$APP"
+          # RustDesks eigenes Signier-Skript (signiert Frameworks und den Dienst einzeln)
+          bash .github/scripts/sign-macos-app.sh flutter/build/macos/Build/Products/Release/RustDesk.app \
+            "$SIGN_IDENTITY" flutter/macos/Runner/Release.entitlements
+
+      - name: App ad-hoc signieren (ohne Zertifikat, Test)
+        if: env.HAS_CERT != 'true'
+        run: codesign --force --deep --sign - flutter/build/macos/Build/Products/Release/RustDesk.app
 
       - name: DMG erstellen, signieren und notarisieren
         if: env.HAS_CERT == 'true'
@@ -149,13 +282,17 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           DMG="rustdesk-${{ inputs.rustdesk_tag }}-${{ matrix.arch }}-dentacom.dmg"
-          mkdir dmg_stage
-          cp -R flutter/build/macos/Build/Products/Release/RustDesk.app dmg_stage/
-          create-dmg --volname "RustDesk" --app-drop-link 450 170 --skip-jenkins "$DMG" dmg_stage/
-          codesign --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+          create-dmg --volname "RustDesk" --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" \
+            --window-size 800 400 --app-drop-link 600 185 "$DMG" ./flutter/build/macos/Build/Products/Release/RustDesk.app
+          codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
           xcrun notarytool submit "$DMG" \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" \
-            --wait
+            --wait --timeout 1h | tee "$RUNNER_TEMP/notary.txt"
+          if ! grep -q "status: Accepted" "$RUNNER_TEMP/notary.txt"; then
+            ID=$(awk '/^  id:/{print $2; exit}' "$RUNNER_TEMP/notary.txt")
+            [ -n "$ID" ] && xcrun notarytool log "$ID" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true
+            echo "::error::Notarisierung abgelehnt"; exit 1
+          fi
           xcrun stapler staple "$DMG"
           spctl -a -t open --context context:primary-signature -v "$DMG"
           echo "DMG=$DMG" >> "$GITHUB_ENV"
@@ -163,12 +300,9 @@ jobs:
       - name: Unsignierte DMG erstellen (Test)
         if: env.HAS_CERT != 'true'
         run: |
-          APP=flutter/build/macos/Build/Products/Release/RustDesk.app
-          codesign --force --deep --sign - "$APP"
           DMG="rustdesk-${{ inputs.rustdesk_tag }}-${{ matrix.arch }}-dentacom-UNSIGNIERT.dmg"
-          mkdir dmg_stage
-          cp -R "$APP" dmg_stage/
-          create-dmg --volname "RustDesk" --app-drop-link 450 170 --skip-jenkins "$DMG" dmg_stage/
+          create-dmg --volname "RustDesk" --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" \
+            --window-size 800 400 --app-drop-link 600 185 "$DMG" ./flutter/build/macos/Build/Products/Release/RustDesk.app
           echo "DMG=$DMG" >> "$GITHUB_ENV"
 
       - name: DMG bereitstellen
