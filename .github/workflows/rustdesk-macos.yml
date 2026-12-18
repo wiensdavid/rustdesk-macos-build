@@ -59,7 +59,26 @@ jobs:
           grep -q "\"${PUB_KEY}\""   "$CFG" || { echo "::error::Key nicht ersetzt"; exit 1; }
 
       - name: Build-Werkzeuge installieren
-        run: brew install llvm create-dmg
+        run: brew install create-dmg
+
+      # LLVM (nur für den Bridge-Generator).
+      # Apple Silicon: Homebrew, wie bisher (läuft).
+      - name: LLVM installieren (arm64, Homebrew)
+        if: matrix.arch == 'arm64'
+        run: echo "LLVM_DIR=$(brew --prefix)/opt/llvm" >> "$GITHUB_ENV" && brew install llvm
+
+      # Intel: Homebrew hat dort keine fertigen LLVM-Pakete mehr und baut aus dem
+      # Quellcode (hing im Test >30 Min.). Daher fertiges LLVM-Release.
+      - name: LLVM installieren (x86_64, LLVM-Release)
+        if: matrix.arch == 'x86_64'
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "15.0.7"
+          directory: ${{ runner.temp }}/llvm
+
+      - name: LLVM-Pfad setzen (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: echo "LLVM_DIR=$RUNNER_TEMP/llvm" >> "$GITHUB_ENV" && "$RUNNER_TEMP/llvm/bin/clang" --version
 
       - name: NASM 2.16 installieren
         run: |
@@ -115,7 +134,7 @@ jobs:
             --rust-input ./src/flutter_ffi.rs \
             --dart-output ./flutter/lib/generated_bridge.dart \
             --c-output ./flutter/macos/Runner/bridge_generated.h \
-            --llvm-path "$(brew --prefix llvm)"
+            --llvm-path "$LLVM_DIR"
 
       - name: vcpkg einrichten
         uses: lukka/run-vcpkg@v11
