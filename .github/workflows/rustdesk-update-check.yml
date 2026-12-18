@@ -1,0 +1,49 @@
+name: Neue RustDesk-Version prüfen
+
+# Jeden Montag: Gibt es eine neuere RustDesk-Version als die, auf die der Build
+# eingestellt ist? Dann wird ein Issue geöffnet. GitHub schickt dazu eine E-Mail.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"   # Montag 06:00 UTC (07:00 Uhr deutscher Winterzeit)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Versionen vergleichen und ggf. Issue öffnen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Version, auf die der Build eingestellt ist (Standardwert im Build-Workflow)
+          CURRENT=$(grep -A4 'rustdesk_tag:' .github/workflows/rustdesk-macos.yml | sed -n 's/.*default: "\(.*\)".*/\1/p' | head -1)
+          # Neueste offizielle RustDesk-Version (ohne Vorabversionen wie "nightly")
+          LATEST=$(gh api repos/rustdesk/rustdesk/releases/latest --jq .tag_name)
+          echo "Build eingestellt auf: $CURRENT, neueste RustDesk-Version: $LATEST"
+          [ -n "$CURRENT" ] && [ -n "$LATEST" ] || { echo "::error::Version nicht ermittelt"; exit 1; }
+          if [ "$CURRENT" = "$LATEST" ]; then echo "Aktuell."; exit 0; fi
+          NEWEST=$(printf '%s\n%s\n' "$CURRENT" "$LATEST" | sort -V | tail -1)
+          [ "$NEWEST" = "$LATEST" ] || { echo "Build ist neuer als das letzte Release."; exit 0; }
+
+          TITLE="Neue RustDesk-Version $LATEST verfügbar"
+          if gh api "repos/$REPO/issues?state=open&per_page=100" --jq '.[].title' | grep -Fxq "$TITLE"; then
+            echo "Issue gibt es schon."; exit 0
+          fi
+          gh api "repos/$REPO/issues" -f title="$TITLE" -f body="RustDesk $LATEST ist erschienen (Build ist auf $CURRENT eingestellt).
+
+          Release-Hinweise: https://github.com/rustdesk/rustdesk/releases/tag/$LATEST
+
+          Vorgehen:
+          1. Unter Actions → „RustDesk macOS (Dentacom)“ → „Run workflow“ die Version $LATEST eintragen und starten.
+          2. Schlägt der Build fehl, die Versionswerte oben im Workflow mit RustDesks .github/workflows/flutter-build.yml für $LATEST abgleichen.
+          3. Klappt alles, den Standardwert im Workflow auf $LATEST setzen und dieses Issue schließen."
